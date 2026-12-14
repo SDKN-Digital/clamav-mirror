@@ -1,0 +1,76 @@
+# Зеркало баз ClamAV для k3s. Из кластера (egress в РБ) database.clamav.net отдаёт 403 — freshclam не работает.
+# Поэтому базы качает GitHub-hosted раннер (вне РБ) через cvdupdate и публикует в GHCR как OCI-артефакт
+# ghcr.io/sdkn-digital/clamav-db:latest (+ неизменяемый тег с датой — для отката). В кластере sidecar clamd (clamav-sync-image)
+# раз в час сверяет digest тега latest, при изменении тянет файлы и шлёт clamd RELOAD. Подробности — docs/clamav.md в SDKN-Digital/sdkn-k8s.
+# Этикет зеркала: cvdupdate проверяет версию по DNS TXT и качает только новые файлы; чтобы раннер не тянул main.cvd
+# (~160 МБ) с CDN при каждом запуске, начальное состояние берём из предыдущего артефакта.
+name: ClamAV mirror
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"   # каждые 6 часов, не на круглый час (CDN в это время перегружен)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: clamav-mirror
+  cancel-in-progress: false
+
+env:
+  REPO: ghcr.io/sdkn-digital/clamav-db
+  CVDUPDATE_VERSION: "1.2.0"
+  ORAS_VERSION: "1.4.0"
+
+jobs:
+  mirror:
+    # Именно GitHub-hosted: раннеры внутри k3s выходят в интернет из РБ и получат 403. Репозиторий публичный — минуты бесплатны.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: oras-project/setup-oras@v1
+        with:
+          version: ${{ env.ORAS_VERSION }}
+
+      - name: Логин в GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Начальное состояние из прошлого артефакта
+        run: |
+          mkdir -p db
+          # Первый запуск: артефакта ещё нет — это не ошибка, cvdupdate скачает всё сам.
+          oras pull "$REPO:latest" -o db || echo "предыдущего артефакта нет, качаем с нуля"
+
+      - name: cvdupdate
+        run: |
+          pip install "cvdupdate==${CVDUPDATE_VERSION}"
+          cvd config set --dbdir "$PWD/db"
+          cvd update
+          ls -l db
+
+      - name: Проверка файлов
+        working-directory: db
+        run: |
+          check() { # файл, минимальный размер в байтах
+            test "$(stat -c %s "$1")" -ge "$2" || { echo "::error::$1 слишком мал"; exit 1; }
+            test "$(head -c 10 "$1")" = "ClamAV-VDB" || { echo "::error::$1 не CVD"; exit 1; }
+          }
+          check main.cvd 30000000
+          check daily.cvd 10000000
+          check bytecode.cvd 100000
+
+      - name: Публикация в GHCR
+        working-directory: db
+        run: |
+          stamp=$(date -u +%Y%m%d-%H%M)
+          # В кластере нужны только .cvd (clamd читает их напрямую); .cdiff нужны freshclam-клиентам, у нас freshclam нет.
+          # Слои main/daily/bytecode — отдельные blob'ы: неизменившиеся не перезаливаются.
+          oras push "$REPO:latest,$stamp" \
+            --artifact-type application/vnd.sdkn.clamav-db.v1 \
+            --annotation "org.opencontainers.image.created=$(date -u +%FT%TZ)" \
+            --annotation "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            main.cvd:application/vnd.clamav.cvd \
+            daily.cvd:application/vnd.clamav.cvd \
+            bytecode.cvd:application/vnd.clamav.cvd
