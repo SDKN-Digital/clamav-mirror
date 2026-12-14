@@ -22,7 +22,7 @@ concurrency:
 env:
   REPO: ghcr.io/sdkn-digital/clamav-db
   CVDUPDATE_VERSION: "1.2.0"
-  ORAS_VERSION: "1.3.6"  # setup-oras@v1 пока не знает 1.4.0
+  ORAS_VERSION: "1.4.0"
 
 jobs:
   mirror:
@@ -30,9 +30,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: oras-project/setup-oras@v1
-        with:
-          version: ${{ env.ORAS_VERSION }}
+      # setup-oras@v1 знает только старые версии ORAS — ставим из релиза GitHub с проверкой sha256.
+      - name: ORAS
+        run: |
+          curl -fsSL -o /tmp/oras.tgz "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_checksums.txt" \
+            | grep " oras_${ORAS_VERSION}_linux_amd64.tar.gz$" | sed 's|  .*|  /tmp/oras.tgz|' | sha256sum -c -
+          sudo tar -xzf /tmp/oras.tgz -C /usr/local/bin oras
+          oras version
 
       - name: Логин в GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
