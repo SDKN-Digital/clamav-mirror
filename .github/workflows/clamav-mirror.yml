@@ -22,7 +22,7 @@ concurrency:
 env:
   REPO: ghcr.io/sdkn-digital/clamav-db
   CVDUPDATE_VERSION: "1.2.0"
-  ORAS_VERSION: "1.4.0"
+  ORAS_VERSION: "1.3.6"  # setup-oras@v1 пока не знает 1.4.0
 
 jobs:
   mirror:
