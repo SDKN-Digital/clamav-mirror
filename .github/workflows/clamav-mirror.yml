@@ -36,10 +36,10 @@ jobs:
         run: |
           mkdir -p db
           # Первый запуск: образа ещё нет — это не ошибка, cvdupdate скачает всё сам.
-          if docker pull "$IMAGE:latest"; then
-            id=$(docker create "$IMAGE:latest" true)
-            docker cp "$id:/db/." db/
-            docker rm "$id" >/dev/null
+          # Нет образа или он старого формата (без /db) — не ошибка: cvdupdate скачает всё сам.
+          if docker pull -q "$IMAGE:latest" && id=$(docker create "$IMAGE:latest" true); then
+            docker cp "$id:/db/." db/ || echo "в прошлом образе нет /db, качаем с нуля"
+            docker rm "$id" >/dev/null || true
           else
             echo "предыдущего образа нет, качаем с нуля"
           fi
