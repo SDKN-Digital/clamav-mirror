@@ -1,9 +1,10 @@
 # Зеркало баз ClamAV для k3s. Из кластера (egress в РБ) database.clamav.net отдаёт 403 — freshclam не работает.
-# Поэтому базы качает GitHub-hosted раннер (вне РБ) через cvdupdate и публикует в GHCR как OCI-артефакт
-# ghcr.io/sdkn-digital/clamav-db:latest (+ неизменяемый тег с датой — для отката). В кластере sidecar clamd (clamav-sync-image)
-# раз в час сверяет digest тега latest, при изменении тянет файлы и шлёт clamd RELOAD. Подробности — docs/clamav.md в SDKN-Digital/sdkn-k8s.
-# Этикет зеркала: cvdupdate проверяет версию по DNS TXT и качает только новые файлы; чтобы раннер не тянул main.cvd
-# (~160 МБ) с CDN при каждом запуске, начальное состояние берём из предыдущего артефакта.
+# Поэтому базы качает GitHub-hosted раннер (вне РБ; репозиторий публичный — минуты бесплатны) через cvdupdate
+# и публикует их ОБРАЗОМ ghcr.io/sdkn-digital/clamav-db:latest (+ неизменяемый тег с датой — для отката).
+# Пакет приватный: образ тянет containerd узлов k3s с уже настроенными учётными данными GHCR (без секретов в поде).
+# В поде clamd initContainer копирует /db/*.cvd в каталог баз; CronJob раз в 6 ч перезапускает clamd.
+# Подробности — docs/clamav.md в SDKN-Digital/sdkn-k8s.
+# Этикет зеркала: cvdupdate проверяет версию по DNS TXT и качает только новое; начальное состояние берём из прошлого образа.
 name: ClamAV mirror
 
 on:
@@ -20,33 +21,28 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  REPO: ghcr.io/sdkn-digital/clamav-db
+  IMAGE: ghcr.io/sdkn-digital/clamav-db
   CVDUPDATE_VERSION: "1.2.0"
-  ORAS_VERSION: "1.4.0"
 
 jobs:
   mirror:
-    # Именно GitHub-hosted: раннеры внутри k3s выходят в интернет из РБ и получат 403. Репозиторий публичный — минуты бесплатны.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # setup-oras@v1 знает только старые версии ORAS — ставим из релиза GitHub с проверкой sha256.
-      - name: ORAS
-        run: |
-          curl -fsSL -o /tmp/oras.tgz "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
-          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_checksums.txt" \
-            | grep " oras_${ORAS_VERSION}_linux_amd64.tar.gz$" | sed 's|  .*|  /tmp/oras.tgz|' | sha256sum -c -
-          sudo tar -xzf /tmp/oras.tgz -C /usr/local/bin oras
-          oras version
-
       - name: Логин в GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-      - name: Начальное состояние из прошлого артефакта
+      - name: Начальное состояние из прошлого образа
         run: |
           mkdir -p db
-          # Первый запуск: артефакта ещё нет — это не ошибка, cvdupdate скачает всё сам.
-          oras pull "$REPO:latest" -o db || echo "предыдущего артефакта нет, качаем с нуля"
+          # Первый запуск: образа ещё нет — это не ошибка, cvdupdate скачает всё сам.
+          if docker pull "$IMAGE:latest"; then
+            id=$(docker create "$IMAGE:latest" true)
+            docker cp "$id:/db/." db/
+            docker rm "$id" >/dev/null
+          else
+            echo "предыдущего образа нет, качаем с нуля"
+          fi
 
       - name: cvdupdate
         run: |
@@ -66,16 +62,18 @@ jobs:
           check daily.cvd 10000000
           check bytecode.cvd 100000
 
-      - name: Публикация в GHCR
-        working-directory: db
+      - name: Сборка и публикация образа
         run: |
           stamp=$(date -u +%Y%m%d-%H%M)
-          # В кластере нужны только .cvd (clamd читает их напрямую); .cdiff нужны freshclam-клиентам, у нас freshclam нет.
-          # Слои main/daily/bytecode — отдельные blob'ы: неизменившиеся не перезаливаются.
-          oras push "$REPO:latest,$stamp" \
-            --artifact-type application/vnd.sdkn.clamav-db.v1 \
-            --annotation "org.opencontainers.image.created=$(date -u +%FT%TZ)" \
-            --annotation "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            main.cvd:application/vnd.clamav.cvd \
-            daily.cvd:application/vnd.clamav.cvd \
-            bytecode.cvd:application/vnd.clamav.cvd
+          mkdir -p ctx/db
+          cp db/main.cvd db/daily.cvd db/bytecode.cvd ctx/db/
+          # busybox — чтобы initContainer мог скопировать базы (cp) и проверить шапку (head).
+          printf '%s\n' \
+            'FROM busybox:1.37' \
+            'COPY db/ /db/' \
+            'LABEL org.opencontainers.image.source=https://github.com/${{ github.repository }}' \
+            'LABEL org.opencontainers.image.description="ClamAV databases mirror (main/daily/bytecode.cvd)"' \
+            > ctx/Dockerfile
+          docker build -t "$IMAGE:latest" -t "$IMAGE:$stamp" ctx
+          docker push "$IMAGE:$stamp"
+          docker push "$IMAGE:latest"
